@@ -7,7 +7,10 @@
 
 #include "KmxController.h"
 
+#include <ctype.h>
 #include <dirent.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "utils.h"
 #include "handler.h"
 //namespace kmx {
@@ -38,9 +41,25 @@ KmxController::KmxController(CGCodeInterpreter *interpreter)
   tval_poll_callbacks = {};
   tval_status = {};
 
+  jogTimeoutMs = KMX_DEFAULT_JOG_TIMEOUT_MS;
+  if (const char *envTimeout = getenv("KMX_JOG_TIMEOUT_MS")) {
+    int parsed = atoi(envTimeout);
+    if (parsed >= 100 && parsed <= 5000) {
+      jogTimeoutMs = parsed;
+    }
+  }
+  memset(jogActive, 0, sizeof(jogActive));
+  memset(jogLastRefresh, 0, sizeof(jogLastRefresh));
+
+  runningMdi = false;
+  savedCurrentLine = 0;
+  mdiTempFile[0] = '\0';
+
 }
 
 KmxController::~KmxController() {
+  StopAllJogs();
+  cleanupMdiTempFile();
   if (!offline) km->ReleaseToken();
   if (Interpreter) delete Interpreter;
   if (CM) delete CM;
@@ -51,6 +70,8 @@ KmxController::~KmxController() {
 }
 
 void KmxController::Shutdown(){
+  StopAllJogs();
+  cleanupMdiTempFile();
   if (offline) return;
   // release token since server might still be running
   km->ReleaseToken();
@@ -172,6 +193,7 @@ void KmxController::CycleStart() {
 
 }
 void KmxController::Halt() {
+  StopAllJogs();
   if (interpreting) {
     performPostHaltCommand=true;
     Interpreter->Halt();
@@ -180,6 +202,7 @@ void KmxController::Halt() {
 
 void KmxController::EmergencyStop()
 {
+  StopAllJogs();
   if(km->WaitToken(false, 1000) == KMOTION_LOCKED){
     char s[MAX_LINE];
     int i;
@@ -217,23 +240,165 @@ void KmxController::DoErrorMessage(const char * msg){
 }
 
 void KmxController::Jog(int axis, int speed){
+  if (offline || axis < 0 || axis >= KMX_MAX_JOG_AXES) {
+    return;
+  }
   char command[32];
-  snprintf(command, 32, "Jog%d=%d", axis, speed);
+  snprintf(command, sizeof(command), "Jog%d=%d", axis, speed);
 
-  if(speed == 0){ //Stop jog
-    //if(jogging[axis]){
-    if(km->WriteLine(command)){
-        if(speed > 0){
-          //jogging[axis] = false;
-        }
-      }
-    //}
-  } else { // start jog
-
-    if(km->WriteLine(command)){
-        //jogging[axis] = true;
+  if (speed == 0) { // Stop jog
+    jogActive[axis] = false;
+    km->WriteLine(command);
+  } else { // Start or refresh jog heartbeat
+    if (!km->WriteLine(command)) {
+      jogActive[axis] = true;
+      gettimeofday(&jogLastRefresh[axis], NULL);
     }
   }
+}
+
+void KmxController::StopAllJogs() {
+  for (int i = 0; i < KMX_MAX_JOG_AXES; i++) {
+    if (jogActive[i]) {
+      Jog(i, 0);
+    }
+  }
+}
+
+void KmxController::checkJogDeadman() {
+  if (offline) {
+    return;
+  }
+  bool anyActive = false;
+  for (int i = 0; i < KMX_MAX_JOG_AXES; i++) {
+    if (jogActive[i]) {
+      anyActive = true;
+      break;
+    }
+  }
+  if (!anyActive) {
+    return;
+  }
+  struct timeval now, diff;
+  gettimeofday(&now, NULL);
+  for (int i = 0; i < KMX_MAX_JOG_AXES; i++) {
+    if (!jogActive[i]) {
+      continue;
+    }
+    timersub(&now, &jogLastRefresh[i], &diff);
+    long elapsedMs = diff.tv_sec * 1000 + diff.tv_usec / 1000;
+    if (elapsedMs >= jogTimeoutMs) {
+      log_info("Jog deadman timeout on axis %d (%ld ms >= %d ms); stopping jog",
+               i, elapsedMs, jogTimeoutMs);
+      Jog(i, 0);
+    }
+  }
+}
+
+void KmxController::cleanupMdiTempFile() {
+  if (mdiTempFile[0] != '\0') {
+    unlink(mdiTempFile);
+    mdiTempFile[0] = '\0';
+  }
+}
+
+int KmxController::Mdi(const char *gcode) {
+  if (offline || interpreting || gcode == NULL) {
+    return -1;
+  }
+  const char *start = gcode;
+  while (*start && isspace((unsigned char)*start)) {
+    start++;
+  }
+  size_t len = strlen(start);
+  while (len > 0 && isspace((unsigned char)start[len - 1])) {
+    len--;
+  }
+  if (len == 0) {
+    return -1;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (start[i] == '\r' || start[i] == '\n') {
+      return -1; // Single G-code line only
+    }
+  }
+
+  cleanupMdiTempFile();
+  char tmpl[256];
+  snprintf(tmpl, sizeof(tmpl), "/tmp/kmx-mdi-XXXXXX");
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    DoErrorMessage("Failed to create temporary MDI file");
+    return -1;
+  }
+  FILE *fp = fdopen(fd, "w");
+  if (!fp) {
+    close(fd);
+    unlink(tmpl);
+    return -1;
+  }
+  if (fwrite(start, 1, len, fp) != len || fputc('\n', fp) == EOF) {
+    fclose(fp);
+    unlink(tmpl);
+    return -1;
+  }
+  fclose(fp);
+
+  snprintf(mdiTempFile, sizeof(mdiTempFile), "%s", tmpl);
+  savedCurrentLine = currentLine;
+  runningMdi = true;
+  interpret(2, mdiTempFile, 0, 0, false);
+  if (!interpreting && runningMdi) {
+    // Immediate failure before callback ran
+    currentLine = savedCurrentLine;
+    runningMdi = false;
+    cleanupMdiTempFile();
+    return -1;
+  }
+  return 0;
+}
+
+int KmxController::SetFixture(int fixture) {
+  if (offline || interpreting || fixture < 1 || fixture > 9) {
+    return -1;
+  }
+  return Interpreter->ChangeFixtureNumber(fixture);
+}
+
+int KmxController::SetOrigin(int index, double x, double y, double z,
+                             double a, double b, double c, double u, double v) {
+  if (offline || interpreting || index < 0 || index > 9) {
+    return -1;
+  }
+  return Interpreter->SetOrigin(index, x, y, z, a, b, c, u, v);
+}
+
+int KmxController::SetBlockDelete(bool enabled) {
+  if (offline || interpreting || !Interpreter || !Interpreter->p_setup) {
+    return -1;
+  }
+  Interpreter->p_setup->block_delete = enabled ? ON : OFF;
+  return 0;
+}
+
+int KmxController::SetFeedRateOverride(double v) {
+  if (offline || !CM) {
+    return -1;
+  }
+  if (v < 0.01) v = 0.01;
+  if (v > 5.0) v = 5.0;
+  CM->SetFeedRateOverride(v);
+  return 0;
+}
+
+int KmxController::SetSpindleRateOverride(double v) {
+  if (offline || !CM) {
+    return -1;
+  }
+  if (v < 0.01) v = 0.01;
+  if (v > 5.0) v = 5.0;
+  CM->SetSpindleRateOverride(v);
+  return 0;
 }
 void KmxController::Feedhold(){
   //TODO wait token should be done globaly when handling requests that interact with board
@@ -326,7 +491,9 @@ void KmxController::OnStatusCallback(int line_no, const char *msg) {
   //This is a non blocking call from other thread to be enqueued in poll thread
   char * buf = NULL; 
   bool blocking = false;
-  currentLine = line_no;
+  if (!runningMdi) {
+    currentLine = line_no;
+  }
   int id = CreateStatusCallbackData(line_no, msg, blocking, &buf);
   mq->EnqueueCallback(id, buf, blocking);
 
@@ -341,7 +508,13 @@ void KmxController::OnCompleteCallback(int status, int line_no, int sequence_num
   char * buf = NULL; 
   bool blocking = false;
   interpreting = false;
-  currentLine = line_no;
+  if (runningMdi) {
+    currentLine = savedCurrentLine;
+    runningMdi = false;
+    cleanupMdiTempFile();
+  } else {
+    currentLine = line_no;
+  }
 
   if (performPostHaltCommand)
   {
@@ -460,6 +633,7 @@ void KmxController::Poll() {
     if (msPast(&tval_status, 200)) UpdateClient();
     return;
   }
+  checkJogDeadman();
   //poll is called every at least every 100 ms but can be alot more often
   if(msPast(&tval_poll_callbacks,200)){
     //debug("polling callbacks");

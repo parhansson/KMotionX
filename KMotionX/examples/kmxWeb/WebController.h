@@ -10,6 +10,8 @@
 
 #include "KmxController.h"
 #include "mongoose.h"
+#include <string>
+#include <vector>
 #define MAX_RESPONSE MAX_LINE*4 
 enum cb_type {
   CB_STATUS, //Non blocking callback. Called from the interpreter in different thread
@@ -53,6 +55,15 @@ private:
   int callback_counter = 0; //Callback id counter.
   //global poll thread response array, no need to allocate eah time since server is single threaded
   char gp_response[MAX_RESPONSE];
+  std::vector<std::string> allowedOrigins;
+  bool allowAnyOrigin = false;
+
+  void initAllowedOrigins();
+  std::string resolveCorsOrigin(struct mg_connection *conn) const;
+  void sendCorsHeaders(struct mg_connection *conn) const;
+  std::string buildCorsHeaderString(struct mg_connection *conn) const;
+  void emitCapabilities(char *buf, size_t buf_len) const;
+
   void ListDir(struct json_token *paramtoken);
   int OpenFile(struct mg_connection *conn, struct json_token *paramtoken);
   int HandleApiRequest(struct mg_connection *conn);

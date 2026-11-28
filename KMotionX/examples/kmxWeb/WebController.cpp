@@ -6,14 +6,12 @@
  */
 
 #include "WebController.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "json.h"
 #include "utils.h"
-
-//This should be a const * that can be set as startup parameter
-//Or even better read from kmxrc
-#define ALLOWED_ORIGIN "*"
 
 //Emits json resonse
 #define EMIT_RESPONSE_PARAM(fmt,...) w += json_emit(gp_response+w, MAX_RESPONSE-w, fmt, ##__VA_ARGS__);
@@ -37,10 +35,106 @@ static const char ACTION_NAMES[][32] = { "M_Action_None", "M_Action_Setbit", "M_
 WebController::WebController(CGCodeInterpreter *interpreter, mg_server *serv)
 :KmxController(interpreter) {
   server = serv;
+  initAllowedOrigins();
 }
 
 WebController::~WebController() {
 
+}
+
+void WebController::initAllowedOrigins() {
+  allowedOrigins.clear();
+  allowAnyOrigin = false;
+  const char *env = getenv("KMX_ALLOWED_ORIGINS");
+  if (!env || !env[0]) {
+    return;
+  }
+  std::string list(env);
+  size_t pos = 0;
+  while (pos <= list.size()) {
+    size_t comma = list.find(',', pos);
+    std::string entry = (comma == std::string::npos)
+        ? list.substr(pos)
+        : list.substr(pos, comma - pos);
+    size_t start = 0;
+    while (start < entry.size() && isspace((unsigned char)entry[start])) {
+      start++;
+    }
+    size_t end = entry.size();
+    while (end > start && isspace((unsigned char)entry[end - 1])) {
+      end--;
+    }
+    if (end > start) {
+      std::string trimmed = entry.substr(start, end - start);
+      if (trimmed == "*") {
+        allowAnyOrigin = true;
+      } else {
+        allowedOrigins.push_back(trimmed);
+      }
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+}
+
+std::string WebController::resolveCorsOrigin(struct mg_connection *conn) const {
+  const char *origin = mg_get_header(conn, "Origin");
+  if (!origin || !origin[0]) {
+    return "";
+  }
+  if (allowAnyOrigin) {
+    return "*";
+  }
+  if (!allowedOrigins.empty()) {
+    for (size_t i = 0; i < allowedOrigins.size(); i++) {
+      if (allowedOrigins[i] == origin) {
+        return origin;
+      }
+    }
+    return "";
+  }
+  // Safe same-origin fallback when KMX_ALLOWED_ORIGINS is not configured.
+  const char *host = mg_get_header(conn, "Host");
+  if (host && host[0]) {
+    std::string httpOrigin = std::string("http://") + host;
+    std::string httpsOrigin = std::string("https://") + host;
+    if (httpOrigin == origin || httpsOrigin == origin) {
+      return origin;
+    }
+  }
+  return "";
+}
+
+void WebController::sendCorsHeaders(struct mg_connection *conn) const {
+  std::string allowed = resolveCorsOrigin(conn);
+  if (!allowed.empty()) {
+    mg_send_header(conn, "Access-Control-Allow-Origin", allowed.c_str());
+    if (allowed != "*") {
+      mg_send_header(conn, "Vary", "Origin");
+    }
+  }
+}
+
+std::string WebController::buildCorsHeaderString(struct mg_connection *conn) const {
+  std::string allowed = resolveCorsOrigin(conn);
+  if (allowed.empty()) {
+    return "";
+  }
+  std::string hdrs = "Access-Control-Allow-Origin: " + allowed + "\r\n";
+  if (allowed != "*") {
+    hdrs += "Vary: Origin\r\n";
+  }
+  return hdrs;
+}
+
+void WebController::emitCapabilities(char *buf, size_t buf_len) const {
+  snprintf(buf, buf_len,
+      "{\"apiVersion\":1,\"offline\":%s,\"maxAxes\":8,\"jogHeartbeatMs\":%d,"
+      "\"features\":{\"capabilities\":true,\"deadmanJog\":true,\"mdi\":true,\"fixtures\":true}}",
+      offline ? "true" : "false",
+      GetJogTimeoutMs());
 }
 
 int WebController::Setup(){
@@ -105,7 +199,7 @@ void WebController::UpdateClient() {
   int current_machine_len = strlen(settings_file->path);
   //copy struct and avoid padding wich may differ on platforms
   size_t size = 456 + 6*8 + 4*4 + current_file_len+4 +current_machine_len+4 + 8;//sizeof(main_status);
-  char * msg = (char*)malloc(size);
+  char * msg = (char*)calloc(1, size);
   char * msgPtr = msg;
   //client does not expect sizeof(int) but exaclyt 4 bytes for an int
   MEMCPY(msgPtr, &main_status.VersionAndSize, 4);
@@ -199,6 +293,19 @@ void WebController::UpdateClient() {
   MEMCPY(msgPtr, settings_file->path, current_machine_len);
   MEMCPY(msgPtr, &settings_file->timestamp, 4);
 
+  // Append active interpreter units & distance mode in the trailing reserved bytes
+  // (backwards-compatible with older clients that ignore trailing bytes):
+  // length_units: 1 = inches (G20), 2 = mm (G21); distance_mode: 0 = G90, 1 = G91.
+  unsigned char length_units =
+      (Interpreter->p_setup && Interpreter->p_setup->length_units == CANON_UNITS_MM) ? 2 : 1;
+  unsigned char distance_mode =
+      (Interpreter->p_setup && Interpreter->p_setup->distance_mode == MODE_INCREMENTAL) ? 1 : 0;
+  unsigned char block_delete =
+      (Interpreter->p_setup && Interpreter->p_setup->block_delete) ? 1 : 0;
+  MEMCPY(msgPtr, &length_units, 1);
+  MEMCPY(msgPtr, &distance_mode, 1);
+  MEMCPY(msgPtr, &block_delete, 1);
+
 /*
   if (Interpreter->p_setup->distance_mode==MODE_ABSOLUTE)
     CheckRadioButton(IDC_Rel,IDC_Abs,IDC_Abs);
@@ -228,8 +335,20 @@ int WebController::DoCallback(const char *data){
 int WebController::OnEventRequest(struct mg_connection *conn) {
   if (!strcmp(conn->request_method, "OPTIONS")) {
     //Dont let mongoose handle preflight request
+    const char *origin = mg_get_header(conn, "Origin");
+    std::string allowed = resolveCorsOrigin(conn);
+    if (origin && origin[0] && allowed.empty()) {
+      mg_send_status(conn, 403);
+      mg_printf_data(conn, "%s", "Origin not allowed");
+      return MG_TRUE;
+    }
     mg_send_status(conn, 204);
-    mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+    if (!allowed.empty()) {
+      mg_send_header(conn, "Access-Control-Allow-Origin", allowed.c_str());
+      if (allowed != "*") {
+        mg_send_header(conn, "Vary", "Origin");
+      }
+    }
     mg_send_header(conn, "Access-Control-Allow-Methods", "POST, GET, OPTIONS");
     mg_send_header(conn, "Access-Control-Allow-Headers", "Content-Type, Authorization");
     mg_send_header(conn, "Access-Control-Max-Age", "3600");
@@ -261,9 +380,8 @@ int WebController::OnEventRequest(struct mg_connection *conn) {
          mg_printf_data(conn, "%s", "Machine resource path denied");
          return MG_TRUE;
        }
-      char headers[128];
-      snprintf(headers, sizeof(headers), "%s: %s\r\n", "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
-      mg_send_file(conn, file, headers);
+      std::string headers = buildCorsHeaderString(conn);
+      mg_send_file(conn, file, headers.c_str());
       return MG_MORE;
   } else if(isRegisteredRoute(conn)){
     //This might be removed. Will be handled in nginx
@@ -293,6 +411,9 @@ int WebController::OnEventRecv(struct mg_connection *conn) {
 }
 
 int WebController::OnEventClose(struct mg_connection *conn) {
+  if (conn->is_websocket) {
+    this->StopAllJogs();
+  }
   // Make sure we free all allocated resources
   if (conn->connection_param != NULL) {
     fclose((FILE *) conn->connection_param);
@@ -409,7 +530,7 @@ void WebController::HandleUploadRequest(struct mg_connection *conn){
       if (!absolutePath(file_name, absoluteFile)) {
         unmapFile(mmFile);
         mg_send_status(conn, 403);
-        mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+        sendCorsHeaders(conn);
         mg_printf_data(conn, "%s", "Machine file path denied");
         OnEventClose(conn);
         return;
@@ -452,7 +573,7 @@ void WebController::HandleUploadRequest(struct mg_connection *conn){
       current_gcode_file->Update();
     }
     //need to send response back to client to avoid wating connection
-    mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+    sendCorsHeaders(conn);
     mg_send_header(conn, "Content-Type", "text/plain");
     mg_printf_data(conn,
         "Written %ld bytes to file: %s\n\n",
@@ -466,6 +587,14 @@ void WebController::HandleUploadRequest(struct mg_connection *conn){
 }
 
 int WebController::HandleApiRequest(struct mg_connection *conn) {
+
+  if (!strcmp(conn->request_method, "GET") && !strcmp(conn->uri, "/api/kmx/capabilities")) {
+    emitCapabilities(gp_response, MAX_RESPONSE);
+    sendCorsHeaders(conn);
+    mg_send_header(conn, "Content-Type", "application/json");
+    mg_printf_data(conn, "%s", gp_response);
+    return MG_TRUE;
+  }
 
   if (conn->content == NULL) {
     //Content is NULL if request method is GET
@@ -485,7 +614,7 @@ int WebController::HandleApiRequest(struct mg_connection *conn) {
     debug("%s/%s/%s\n", argv[0],argv[1],argv[2]);
     result = HandleJsonRequest(conn,argv[1],argv[2]);
   } else {
-    mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+    sendCorsHeaders(conn);
     mg_send_header(conn, "Content-Type", "text/plain");
     mg_printf_data(conn, "KMotionCNC API # query_string %s\n", (char *) conn->query_string);
     mg_printf_data(conn, "KMotionCNC API # uri %s\n", (char *) tofree);
@@ -502,8 +631,9 @@ int WebController::HandleApiRequest(struct mg_connection *conn) {
 int WebController::HandleJsonRequest(struct mg_connection *conn, const char *object, const char *func) {
   if (offline && strcmp(func, "openFile") && strcmp(func, "listDir") &&
       strcmp(func, "setGcodeFile") && strcmp(func, "onUpdateMotionParams") &&
-      strcmp(func, "setMachineFile")) {
+      strcmp(func, "setMachineFile") && strcmp(func, "onGetCapabilities")) {
     mg_send_status(conn, 403);
+    sendCorsHeaders(conn);
     mg_printf_data(conn, "%s", "Motion API disabled in offline preview");
     return MG_TRUE;
   }
@@ -528,7 +658,7 @@ int WebController::HandleJsonRequest(struct mg_connection *conn, const char *obj
   params = 0;
 
   paramtoken = find_json_token(data, "params");
-  if (paramtoken != NULL) {
+  if (paramtoken != NULL && paramtoken->type != JSON_TYPE_NULL) {
     if (paramtoken->type == JSON_TYPE_OBJECT) {
       params = 1;
 
@@ -596,6 +726,51 @@ int WebController::HandleJsonRequest(struct mg_connection *conn, const char *obj
       int action;
       toki(paramtoken, &action);
       ret = this->InvokeAction(action,FlushBeforeUnbufferedOperation);
+    } else if (FUNC_SIGP("onGetCapabilities", 0)) {
+      emitCapabilities(gp_response, MAX_RESPONSE);
+    } else if (FUNC_SIGP("onMdi", 1)) {
+      char *gcode = NULL;
+      toks(paramtoken, &gcode, 0);
+      ret = this->Mdi(gcode);
+      free(gcode);
+    } else if (FUNC_SIGP("onSetFixture", 1)) {
+      int fixture = 0;
+      toki(paramtoken, &fixture);
+      ret = this->SetFixture(fixture);
+    } else if (FUNC_SIGP("onBlockDelete", 1)) {
+      bool enabled = false;
+      if (paramtoken->type == JSON_TYPE_TRUE || paramtoken->type == JSON_TYPE_FALSE) {
+        tokb(paramtoken, &enabled);
+      } else {
+        int val = 0;
+        toki(paramtoken, &val);
+        enabled = val != 0;
+      }
+      ret = this->SetBlockDelete(enabled);
+    } else if (FUNC_SIGP("onSetFro", 1)) {
+      double factor = 1.0;
+      tokd(paramtoken, &factor);
+      ret = this->SetFeedRateOverride(factor);
+    } else if (FUNC_SIGP("onSetSso", 1)) {
+      double factor = 1.0;
+      tokd(paramtoken, &factor);
+      ret = this->SetSpindleRateOverride(factor);
+    } else if (((FUNC_SIGP("onSetOrigin", 7)) || (FUNC_SIGP("onSetOrigin", 9))) &&
+               paramtoken && paramtoken->type == JSON_TYPE_ARRAY) {
+      int index = 0;
+      double x = 0.0, y = 0.0, z = 0.0, a = 0.0, b = 0.0, c = 0.0, u = 0.0, v = 0.0;
+      toki(paramtoken + 1, &index);
+      tokd(paramtoken + 2, &x);
+      tokd(paramtoken + 3, &y);
+      tokd(paramtoken + 4, &z);
+      tokd(paramtoken + 5, &a);
+      tokd(paramtoken + 6, &b);
+      tokd(paramtoken + 7, &c);
+      if (params == 9) {
+        tokd(paramtoken + 8, &u);
+        tokd(paramtoken + 9, &v);
+      }
+      ret = this->SetOrigin(index, x, y, z, a, b, c, u, v);
     } else if (FUNC_SIGP("onDoErrorMessage", 1)) {
       char *p1 = NULL;
       toks(paramtoken, &p1, 0);
@@ -608,7 +783,7 @@ int WebController::HandleJsonRequest(struct mg_connection *conn, const char *obj
   } else {
     log_info("API not implemented %s",object);
   }
-  mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+  sendCorsHeaders(conn);
   mg_send_header(conn, "Content-Type", "application/json");
 
   //Need to send some data or connection will not be closed
@@ -632,13 +807,12 @@ int WebController::OpenFile(struct mg_connection *conn, struct json_token *param
     if (!absolutePath(file, resolved)) {
       free(file);
       mg_send_status(conn, 403);
-      mg_send_header(conn, "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+      sendCorsHeaders(conn);
       mg_printf_data(conn, "%s", "Machine file path denied");
       return MG_TRUE;
     }
-    char headers[128];
-    snprintf(headers, sizeof(headers), "%s: %s\r\n", "Access-Control-Allow-Origin", ALLOWED_ORIGIN);
-    mg_send_file(conn, resolved, headers);
+    std::string headers = buildCorsHeaderString(conn);
+    mg_send_file(conn, resolved, headers.c_str());
     free(file);
     return MG_MORE;
   }

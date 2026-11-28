@@ -21,6 +21,9 @@
 #define ACTION_PROG_START 30
 #define ACTION_PROG_EXIT 31
 
+#define KMX_MAX_JOG_AXES 8
+#define KMX_DEFAULT_JOG_TIMEOUT_MS 500
+
 
 //namespace kmx {
 
@@ -76,6 +79,26 @@ public:
   void LoadGcode(const char* path);
 
   void Jog(int axis, int speed);
+  void StopAllJogs();
+  int GetJogTimeoutMs() const { return jogTimeoutMs; }
+
+  // Execute a single line of G-code when idle (MDI)
+  int Mdi(const char *gcode);
+
+  // Select work coordinate fixture (1..9 => G54..G59.3) when idle
+  int SetFixture(int fixture);
+
+  // Set origin offset (0 = G92 axis offset, 1..9 = G54..G59.3) when idle
+  int SetOrigin(int index, double x, double y, double z, double a, double b, double c, double u = 0.0, double v = 0.0);
+
+  // Enable or disable G-code Block Delete ('/') when idle
+  int SetBlockDelete(bool enabled);
+
+  // Set Feed Rate Override (FRO) factor (1.0 = 100%); allowed while running
+  int SetFeedRateOverride(double v);
+
+  // Set Spindle Speed Override (SSO) factor (1.0 = 100%); allowed while running
+  int SetSpindleRateOverride(double v);
 
   //Applications should this to acknowledge and return value from callback sent to client
   virtual void Acknowledge(int id, int returnValue);
@@ -147,11 +170,21 @@ private:
   CKMotionDLL *km;
   CCoordMotion *CM;
 
+  int jogTimeoutMs;
+  bool jogActive[KMX_MAX_JOG_AXES];
+  struct timeval jogLastRefresh[KMX_MAX_JOG_AXES];
+
+  bool runningMdi;
+  int savedCurrentLine;
+  char mdiTempFile[256];
+
   void interpret(int BoardType,char *InFile,int start,int end,bool restart);
   void ForgetStopIfMoved();
   void setSimulationMode(bool enable);
   int readStatus();
   bool msPast(struct timeval *tval_last, int ms);
+  void checkJogDeadman();
+  void cleanupMdiTempFile();
 
 
 

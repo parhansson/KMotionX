@@ -328,7 +328,8 @@ namespace kmx
 			if (!home || snprintf(selected, sizeof(selected), "%s/.kmotionx/default-machine", home) >= sizeof(selected))
 				throw std::runtime_error("HOME is missing or default machine path is too long");
 		}
-		for (const char *file : {"data/emc.var", "data/Default.tbl", "data/Kinematics.txt"})
+		// data/Kinematics.txt is optional: its absence selects default Cartesian CKinematics in CoordMotion.
+		for (const char *file : {"data/emc.var", "data/Default.tbl"})
 		{
 			std::string path = std::string(selected) + "/" + file;
 			if (access(path.c_str(), R_OK))
