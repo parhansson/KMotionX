@@ -42,11 +42,21 @@ WebController::~WebController() {
 
 }
 
+static const char *DEFAULT_PWA_ORIGIN = "https://parhansson.github.io";
+
 void WebController::initAllowedOrigins() {
   allowedOrigins.clear();
   allowAnyOrigin = false;
   const char *env = getenv("KMX_ALLOWED_ORIGINS");
-  if (!env || !env[0]) {
+  if (!env) {
+    allowedOrigins.push_back(DEFAULT_PWA_ORIGIN);
+    fprintf(stderr,
+            "WARNING: KMX_ALLOWED_ORIGINS is not set; allowing default PWA origin %s "
+            "(set KMX_ALLOWED_ORIGINS=none to restrict to same-origin only).\n",
+            DEFAULT_PWA_ORIGIN);
+    return;
+  }
+  if (!env[0]) {
     return;
   }
   std::string list(env);
@@ -66,7 +76,9 @@ void WebController::initAllowedOrigins() {
     }
     if (end > start) {
       std::string trimmed = entry.substr(start, end - start);
-      if (trimmed == "*") {
+      if (trimmed == "none" || trimmed == "NONE") {
+        // Explicit same-origin only
+      } else if (trimmed == "*") {
         allowAnyOrigin = true;
       } else {
         allowedOrigins.push_back(trimmed);
@@ -87,15 +99,12 @@ std::string WebController::resolveCorsOrigin(struct mg_connection *conn) const {
   if (allowAnyOrigin) {
     return "*";
   }
-  if (!allowedOrigins.empty()) {
-    for (size_t i = 0; i < allowedOrigins.size(); i++) {
-      if (allowedOrigins[i] == origin) {
-        return origin;
-      }
+  for (size_t i = 0; i < allowedOrigins.size(); i++) {
+    if (allowedOrigins[i] == origin) {
+      return origin;
     }
-    return "";
   }
-  // Safe same-origin fallback when KMX_ALLOWED_ORIGINS is not configured.
+  // Always allow same-origin requests matching the Host header.
   const char *host = mg_get_header(conn, "Host");
   if (host && host[0]) {
     std::string httpOrigin = std::string("http://") + host;
@@ -351,6 +360,10 @@ int WebController::OnEventRequest(struct mg_connection *conn) {
     }
     mg_send_header(conn, "Access-Control-Allow-Methods", "POST, GET, OPTIONS");
     mg_send_header(conn, "Access-Control-Allow-Headers", "Content-Type, Authorization");
+    const char *pna = mg_get_header(conn, "Access-Control-Request-Private-Network");
+    if (pna && !strcmp(pna, "true") && !allowed.empty()) {
+      mg_send_header(conn, "Access-Control-Allow-Private-Network", "true");
+    }
     mg_send_header(conn, "Access-Control-Max-Age", "3600");
     return MG_TRUE;
   }
@@ -877,88 +890,166 @@ void WebController::SetMotionParams(const char *buf, size_t len) {
   log_info("SetMotionParams");
   json_token *jsontoken = NULL;
   jsontoken = parse_json2(buf, len);
+  if (!jsontoken) return;
 
   char * name = NULL;
   json_token *token;
 
   MOTION_PARAMS *p=Interpreter->GetMotionParams();
-  double maxAccel,maxVel,countsPerUnit;
-  double breakAngle,collinearTol,cornerTol,facetAngle,tpLookahead;
+  double maxAccel,maxVel,maxJerk,countsPerUnit,radius;
+  double breakAngle,collinearTol,cornerTol,facetAngle,tpLookahead,maxRapidFRO;
 
   breakAngle = collinearTol = cornerTol = facetAngle = tpLookahead = 0;
+  maxRapidFRO = 1.0;
   json_double(jsontoken,"tplanner.breakangle",&breakAngle);
   json_double(jsontoken,"tplanner.cornertolerance",&cornerTol);
   json_double(jsontoken,"tplanner.lookahead",&tpLookahead);
   json_double(jsontoken,"tplanner.collineartolerance",&collinearTol);
   json_double(jsontoken,"tplanner.facetangle",&facetAngle);
+  json_double(jsontoken,"tplanner.maxRapidFRO",&maxRapidFRO);
 
   p->BreakAngle = breakAngle;
   p->CollinearTol = collinearTol;
   p->CornerTol = cornerTol;
   p->FacetAngle = facetAngle;
   p->TPLookahead = tpLookahead;
+  p->MaxRapidFRO = maxRapidFRO > 0.0 ? maxRapidFRO : 1.0;
 
-  //TODO
-  //p->RadiusA = m_RadiusA;
-  //p->RadiusB = m_RadiusB;
-  //p->RadiusC = m_RadiusC;
+  bool arcsToSegs = true;
+  bool doRapidsAsFeeds = false;
+  bool thirdOrderTP = false;
+  bool cubicKnots = false;
+  bool logSegments = false;
+  bool actuatorLimits = false;
+  json_bool(jsontoken, "tplanner.arcsToSegs", &arcsToSegs);
+  json_bool(jsontoken, "tplanner.doRapidsAsFeeds", &doRapidsAsFeeds);
+  json_bool(jsontoken, "tplanner.thirdOrderTP", &thirdOrderTP);
+  json_bool(jsontoken, "tplanner.cubicKnots", &cubicKnots);
+  json_bool(jsontoken, "tplanner.logSegments", &logSegments);
+  json_bool(jsontoken, "tplanner.actuatorLimits", &actuatorLimits);
 
   char path[64];
-  for(int i= 0;i<6;i++){
+  for(int i= 0;i<8;i++){
 
     snprintf(path, 64, "axes[%i]",i);
     token = find_json_token(jsontoken, path);
     if(token){
-      maxAccel = maxVel = countsPerUnit = 0.0;
+      maxAccel = maxVel = maxJerk = countsPerUnit = radius = 0.0;
+      bool degrees = false;
+      bool hasDegrees = json_bool(token, "degrees", &degrees);
       json_str(token,"name",&name,1);
       json_double(token,"countsPerUnit",&countsPerUnit);
       json_double(token,"maxAccel",&maxAccel);
       json_double(token,"maxVel",&maxVel);
+      json_double(token,"maxJerk",&maxJerk);
+      json_double(token,"radius",&radius);
 
-      // default values form KMotionCNCDlg.c
+      // default values from KMotionCNCDlg.cpp
       maxAccel = maxAccel == 0.0?0.01:maxAccel;
       maxVel = maxVel == 0.0?0.1:maxVel;
       //Zero on countPerUnit will abort GCode
       countsPerUnit = countsPerUnit == 0.0?100.0:countsPerUnit;
-      switch (name[0]) {
+      switch (name ? name[0] : '\0') {
         case 'X':
           p->CountsPerInchX = countsPerUnit;
           p->MaxAccelX = maxAccel;
           p->MaxVelX = maxVel;
+          p->MaxJerkX = maxJerk;
           break;
         case 'Y':
           p->CountsPerInchY = countsPerUnit;
           p->MaxAccelY = maxAccel;
           p->MaxVelY = maxVel;
+          p->MaxJerkY = maxJerk;
           break;
         case 'Z':
           p->CountsPerInchZ = countsPerUnit;
           p->MaxAccelZ = maxAccel;
           p->MaxVelZ = maxVel;
+          p->MaxJerkZ = maxJerk;
           break;
         case 'A':
           p->CountsPerInchA = countsPerUnit;
           p->MaxAccelA = maxAccel;
           p->MaxVelA = maxVel;
+          p->MaxJerkA = maxJerk;
+          p->RadiusA = radius;
+          if (hasDegrees) p->DegreesA = degrees;
           break;
         case 'B':
           p->CountsPerInchB = countsPerUnit;
           p->MaxAccelB = maxAccel;
           p->MaxVelB = maxVel;
+          p->MaxJerkB = maxJerk;
+          p->RadiusB = radius;
+          if (hasDegrees) p->DegreesB = degrees;
           break;
         case 'C':
           p->CountsPerInchC = countsPerUnit;
           p->MaxAccelC = maxAccel;
           p->MaxVelC = maxVel;
+          p->MaxJerkC = maxJerk;
+          p->RadiusC = radius;
+          if (hasDegrees) p->DegreesC = degrees;
+          break;
+        case 'U':
+          p->CountsPerInchU = countsPerUnit;
+          p->MaxAccelU = maxAccel;
+          p->MaxVelU = maxVel;
+          p->MaxJerkU = maxJerk;
+          break;
+        case 'V':
+          p->CountsPerInchV = countsPerUnit;
+          p->MaxAccelV = maxAccel;
+          p->MaxVelV = maxVel;
+          p->MaxJerkV = maxJerk;
           break;
       }
 
-    } else {
+    } else if (i < 6) {
       printf("Failed %s\n",path);
     }
 
   }
   free(name);
+
+  // Actuator-Space Constraints (slots 0..7, mirrors KMotionCNCDlg::SetMotionParams)
+  p->ActuatorLimits = actuatorLimits;
+  for (int i = 0; i < MAX_TP_ACTUATORS; i++) {
+    snprintf(path, 64, "tplanner.actuators[%i]", i);
+    token = find_json_token(jsontoken, path);
+    if (token) {
+      double actScale = 0.0, actVel = 0.0, actAccel = 0.0, actJerk = 0.0;
+      bool actDeg = false;
+      json_double(token, "scale", &actScale);
+      json_double(token, "maxVel", &actVel);
+      json_double(token, "maxAccel", &actAccel);
+      json_double(token, "maxJerk", &actJerk);
+      json_bool(token, "degrees", &actDeg);
+      p->ActScale[i] = actScale > 0.0 ? actScale : 100.0;
+      p->MaxActVel[i] = actVel > 0.0 ? actVel : 0.1;
+      p->MaxActAccel[i] = actAccel > 0.0 ? actAccel : 0.01;
+      p->MaxActJerk[i] = actJerk >= 0.0 ? actJerk : 0.0;
+      p->ActDegrees[i] = actDeg;
+    }
+  }
+  if (p->ActuatorLimits) {
+    p->CountsPerInchX = p->ActScale[0];
+    p->CountsPerInchY = p->ActScale[1];
+    p->CountsPerInchZ = p->ActScale[2];
+    p->CountsPerInchA = p->ActScale[3];
+    p->CountsPerInchB = p->ActScale[4];
+    p->CountsPerInchC = p->ActScale[5];
+    p->CountsPerInchU = p->ActScale[6];
+    p->CountsPerInchV = p->ActScale[7];
+  }
+
+  p->ThirdOrderTP = thirdOrderTP;
+  p->CubicKnots = cubicKnots;
+  p->LogSegments = logSegments;
+  p->ArcsToSegs = thirdOrderTP ? true : arcsToSegs;
+  p->DoRapidsAsFeeds = thirdOrderTP ? true : doRapidsAsFeeds;
+
   //M2-M9,S index 2-9
   //userButtons index 11-20
   //M100-M119 index 21 -39
@@ -967,24 +1058,6 @@ void WebController::SetMotionParams(const char *buf, size_t len) {
   setInterpreterActionParams(jsontoken, MCODE_ACTIONS_SPECIAL_OFFSET,MAX_MCODE_ACTIONS_SPECIAL,"specialActions[%i]");
   setInterpreterActionParams(jsontoken, MAX_MCODE_ACTIONS_M1,MAX_MCODE_ACTIONS_BUTTONS,"userActions[%i]");
   setInterpreterActionParams(jsontoken, MCODE_ACTIONS_M100_OFFSET,MAX_MCODE_ACTIONS_M100,"extendedActions[%i]");
-
-
-  //printf("X %lf, %lf, %lf \n",p->CountsPerInchX,p->MaxAccelX, p->MaxVelX );
-  //printf("Y %lf, %lf, %lf \n",p->CountsPerInchY,p->MaxAccelY, p->MaxVelY );
-  //printf("Z %lf, %lf, %lf \n",p->CountsPerInchZ,p->MaxAccelZ, p->MaxVelZ );
-  //printf("A %lf, %lf, %lf \n",p->CountsPerInchA,p->MaxAccelA, p->MaxVelA );
-  //printf("B %lf, %lf, %lf \n",p->CountsPerInchB,p->MaxAccelB, p->MaxVelB );
-  //printf("C %lf, %lf, %lf \n",p->CountsPerInchC,p->MaxAccelC, p->MaxVelC );
-
-  //TODO
-  //strcpy(Interpreter->ToolFile,m_ToolFile);
-  //strcpy(Interpreter->SetupFile,m_SetupFile);
-  //strcpy(Interpreter->GeoFile,m_GeoFile);
-  //strcpy(Interpreter->VarsFile,m_VarsFile);
-  //p->DegreesA = m_DegreesA!=0;
-  //p->DegreesB = m_DegreesB!=0;
-  //p->DegreesC = m_DegreesC!=0;
-  p->ArcsToSegs = true;;
 
   Interpreter->CoordMotion->SetTPParams();
 
