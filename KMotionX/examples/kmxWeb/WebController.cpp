@@ -8,8 +8,10 @@
 #include "WebController.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <set>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include "json.h"
 #include "utils.h"
 
@@ -140,8 +142,8 @@ std::string WebController::buildCorsHeaderString(struct mg_connection *conn) con
 
 void WebController::emitCapabilities(char *buf, size_t buf_len) const {
   snprintf(buf, buf_len,
-      "{\"apiVersion\":1,\"offline\":%s,\"maxAxes\":8,\"jogHeartbeatMs\":%d,"
-      "\"features\":{\"capabilities\":true,\"deadmanJog\":true,\"mdi\":true,\"fixtures\":true}}",
+      "{\"apiVersion\":2,\"offline\":%s,\"maxAxes\":8,\"jogHeartbeatMs\":%d,"
+      "\"features\":{\"capabilities\":true,\"deadmanJog\":true,\"mdi\":true,\"fixtures\":true,\"semanticResources\":true}}",
       offline ? "true" : "false",
       GetJogTimeoutMs());
 }
@@ -358,7 +360,7 @@ int WebController::OnEventRequest(struct mg_connection *conn) {
         mg_send_header(conn, "Vary", "Origin");
       }
     }
-    mg_send_header(conn, "Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+    mg_send_header(conn, "Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS");
     mg_send_header(conn, "Access-Control-Allow-Headers", "Content-Type, Authorization");
     const char *pna = mg_get_header(conn, "Access-Control-Request-Private-Network");
     if (pna && !strcmp(pna, "true") && !allowed.empty()) {
@@ -599,14 +601,358 @@ void WebController::HandleUploadRequest(struct mg_connection *conn){
   OnEventClose(conn);
 }
 
+static bool decodeUrlSegment(const char *src, std::string &out) {
+  out.clear();
+  if (!src || !src[0]) return false;
+  for (size_t i = 0; src[i] != '\0'; i++) {
+    if (src[i] == '%' && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+      char hex[3] = { src[i + 1], src[i + 2], '\0' };
+      char ch = (char)strtol(hex, NULL, 16);
+      if (ch == '\0') return false;
+      out.push_back(ch);
+      i += 2;
+    } else if (src[i] == '+') {
+      out.push_back(' ');
+    } else {
+      out.push_back(src[i]);
+    }
+  }
+  // Reject path traversal or subdirectories in single-item resource names
+  if (out.empty() || out == "." || out == ".." ||
+      out.find('/') != std::string::npos || out.find('\\') != std::string::npos ||
+      out.find("..") != std::string::npos) {
+    return false;
+  }
+  return true;
+}
+
+static bool fileExistsRegular(const char *absPath) {
+  struct stat st;
+  return stat(absPath, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void collectDirRegularFiles(const char *dirPath, std::set<std::string> &names) {
+  DIR *dp = opendir(dirPath);
+  if (!dp) return;
+  struct dirent *ep;
+  while ((ep = readdir(dp)) != NULL) {
+    if (ep->d_name[0] == '.') continue;
+    std::string full = std::string(dirPath) + "/" + ep->d_name;
+    if (fileExistsRegular(full.c_str())) {
+      names.insert(ep->d_name);
+    }
+  }
+  closedir(dp);
+}
+
+int WebController::ServeResolvedFile(struct mg_connection *conn, const char *absPath, const char *contentType) {
+  FILE *fp = fopen(absPath, "rb");
+  if (!fp) {
+    mg_send_status(conn, 404);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Resource not found");
+    return MG_TRUE;
+  }
+  fseek(fp, 0, SEEK_END);
+  long sz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (sz < 0) {
+    fclose(fp);
+    mg_send_status(conn, 500);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Failed to stat resource");
+    return MG_TRUE;
+  }
+  std::string data;
+  data.resize((size_t)sz);
+  if (sz > 0) {
+    size_t readBytes = fread(&data[0], 1, (size_t)sz, fp);
+    data.resize(readBytes);
+  }
+  fclose(fp);
+  sendCorsHeaders(conn);
+  mg_send_header(conn, "Cache-Control", "no-store");
+  mg_send_header(conn, "Content-Type", contentType);
+  mg_send_data(conn, data.data(), (int)data.size());
+  return MG_TRUE;
+}
+
+int WebController::ServeMachineFile(struct mg_connection *conn, const char *relPath, const char *contentType) {
+  char resolved[MAX_PATH];
+  if (!absolutePath(relPath, resolved)) {
+    mg_send_status(conn, 403);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Machine resource path denied");
+    return MG_TRUE;
+  }
+  return ServeResolvedFile(conn, resolved, contentType);
+}
+
+int WebController::WriteMachineFile(struct mg_connection *conn, const char *relPath, const char *data, size_t len) {
+  char resolved[MAX_PATH];
+  if (!absolutePath(relPath, resolved)) {
+    mg_send_status(conn, 403);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Machine resource path denied");
+    return MG_TRUE;
+  }
+  FILE *fp = fopen(resolved, "wb");
+  if (!fp) {
+    mg_send_status(conn, 400);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Unable to write machine resource");
+    return MG_TRUE;
+  }
+  size_t written = len > 0 ? fwrite(data, 1, len, fp) : 0;
+  fclose(fp);
+  if (written != len) {
+    mg_send_status(conn, 500);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Incomplete write");
+    return MG_TRUE;
+  }
+  if (strcmp(resolved, current_gcode_file->path) == 0) {
+    current_gcode_file->Update();
+  }
+  sendCorsHeaders(conn);
+  mg_send_header(conn, "Content-Type", "application/json");
+  mg_printf_data(conn, "{\"ok\":true,\"bytes\":%zu}", written);
+  return MG_TRUE;
+}
+
+int WebController::ListMachineDirJson(struct mg_connection *conn, const char *relDir) {
+  char resolved[MAX_PATH];
+  if (!absolutePath(relDir, resolved)) {
+    mg_send_status(conn, 403);
+    sendCorsHeaders(conn);
+    mg_printf_data(conn, "%s", "Machine directory denied");
+    return MG_TRUE;
+  }
+  DIR *dp = opendir(resolved);
+  std::string out = "{\"files\":[";
+  if (dp) {
+    bool first = true;
+    struct dirent *ep;
+    while ((ep = readdir(dp)) != NULL) {
+      if (ep->d_name[0] == '.') continue;
+      if (!first) out += ",";
+      first = false;
+      char entryBuf[512];
+      json_emit(entryBuf, sizeof(entryBuf), "{s:s,s:i}", "name", ep->d_name, "type", (int)ep->d_type);
+      out += entryBuf;
+    }
+    closedir(dp);
+  }
+  out += "]}";
+  sendCorsHeaders(conn);
+  mg_send_header(conn, "Cache-Control", "no-store");
+  mg_send_header(conn, "Content-Type", "application/json");
+  mg_send_data(conn, out.data(), (int)out.size());
+  return MG_TRUE;
+}
+
+int WebController::HandleSemanticResourceRequest(struct mg_connection *conn) {
+  const char *uri = conn->uri;
+  const char *method = conn->request_method;
+  bool isGet = strcmp(method, "GET") == 0;
+  bool isPut = strcmp(method, "PUT") == 0;
+  bool isDelete = strcmp(method, "DELETE") == 0;
+
+  if (!isGet && !isPut && !isDelete) {
+    return -1;
+  }
+
+  // 1. Machine settings: GET / PUT /api/kmx/machine
+  if (strcmp(uri, "/api/kmx/machine") == 0) {
+    if (isGet) {
+      return ServeMachineFile(conn, "settings/machine.json", "application/json");
+    }
+    if (isPut) {
+      int res = WriteMachineFile(conn, "settings/machine.json", conn->content ? conn->content : "", conn->content_len);
+      UpdateMotionParams();
+      return res;
+    }
+  }
+
+  // 2. Tool table: GET / PUT /api/kmx/tools
+  if (strcmp(uri, "/api/kmx/tools") == 0) {
+    if (isGet) {
+      return ServeMachineFile(conn, "data/Default.tbl", "text/plain; charset=utf-8");
+    }
+    if (isPut) {
+      return WriteMachineFile(conn, "data/Default.tbl", conn->content ? conn->content : "", conn->content_len);
+    }
+  }
+
+  // 3. Kinematics: GET / PUT / DELETE /api/kmx/kinematics
+  if (strcmp(uri, "/api/kmx/kinematics") == 0) {
+    if (isGet) {
+      char resolved[MAX_PATH];
+      if (!absolutePath("data/Kinematics.txt", resolved)) {
+        mg_send_status(conn, 403);
+        sendCorsHeaders(conn);
+        mg_printf_data(conn, "%s", "Machine resource path denied");
+        return MG_TRUE;
+      }
+      if (!fileExistsRegular(resolved)) {
+        mg_send_status(conn, 204);
+        sendCorsHeaders(conn);
+        mg_send_header(conn, "Cache-Control", "no-store");
+        mg_send_data(conn, "", 0);
+        return MG_TRUE;
+      }
+      return ServeResolvedFile(conn, resolved, "text/plain; charset=utf-8");
+    }
+    if (isPut) {
+      return WriteMachineFile(conn, "data/Kinematics.txt", conn->content ? conn->content : "", conn->content_len);
+    }
+    if (isDelete) {
+      char resolved[MAX_PATH];
+      if (!absolutePath("data/Kinematics.txt", resolved)) {
+        mg_send_status(conn, 403);
+        sendCorsHeaders(conn);
+        mg_printf_data(conn, "%s", "Path denied");
+        return MG_TRUE;
+      }
+      remove(resolved);
+      sendCorsHeaders(conn);
+      mg_send_header(conn, "Content-Type", "application/json");
+      mg_printf_data(conn, "{\"ok\":true}");
+      return MG_TRUE;
+    }
+  }
+
+  // 4. Tool 3D images: GET /api/kmx/tool-images & GET/PUT /api/kmx/tool-images/:name
+  //    Reads machine-local data/tool-images (plus legacy data/ToolImages) and falls back
+  //    to shared installed <share/kmx>/tool-images. Uploads always write to data/tool-images.
+  if (strcmp(uri, "/api/kmx/tool-images") == 0 && isGet) {
+    std::set<std::string> names;
+    char dirBuf[MAX_PATH];
+    if (absolutePath("data/tool-images", dirBuf)) {
+      collectDirRegularFiles(dirBuf, names);
+    }
+    if (absolutePath("data/ToolImages", dirBuf)) {
+      collectDirRegularFiles(dirBuf, names);
+    }
+    const char *resRoot = kmx::getResourcePath();
+    if (resRoot && resRoot[0]) {
+      std::string sharedDir = std::string(resRoot) + "/tool-images";
+      collectDirRegularFiles(sharedDir.c_str(), names);
+    }
+    std::string out = "{\"files\":[";
+    bool first = true;
+    for (std::set<std::string>::const_iterator it = names.begin(); it != names.end(); ++it) {
+      if (!first) out += ",";
+      first = false;
+      char entryBuf[512];
+      json_emit(entryBuf, sizeof(entryBuf), "{s:s,s:i}", "name", it->c_str(), "type", (int)DT_REG);
+      out += entryBuf;
+    }
+    out += "]}";
+    sendCorsHeaders(conn);
+    mg_send_header(conn, "Content-Type", "application/json");
+    mg_send_data(conn, out.data(), (int)out.size());
+    return MG_TRUE;
+  }
+  if (strncmp(uri, "/api/kmx/tool-images/", 21) == 0) {
+    std::string name;
+    if (!decodeUrlSegment(uri + 21, name)) {
+      mg_send_status(conn, 400);
+      sendCorsHeaders(conn);
+      mg_printf_data(conn, "%s", "Invalid tool image name");
+      return MG_TRUE;
+    }
+    if (isGet) {
+      char resolved[MAX_PATH];
+      std::string localLower = "data/tool-images/" + name;
+      if (absolutePath(localLower.c_str(), resolved) && fileExistsRegular(resolved)) {
+        return ServeResolvedFile(conn, resolved, "application/octet-stream");
+      }
+      std::string localLegacy = "data/ToolImages/" + name;
+      if (absolutePath(localLegacy.c_str(), resolved) && fileExistsRegular(resolved)) {
+        return ServeResolvedFile(conn, resolved, "application/octet-stream");
+      }
+      const char *resRoot = kmx::getResourcePath();
+      if (resRoot && resRoot[0]) {
+        std::string sharedFile = std::string(resRoot) + "/tool-images/" + name;
+        if (fileExistsRegular(sharedFile.c_str())) {
+          return ServeResolvedFile(conn, sharedFile.c_str(), "application/octet-stream");
+        }
+      }
+      mg_send_status(conn, 404);
+      sendCorsHeaders(conn);
+      mg_printf_data(conn, "%s", "Resource not found");
+      return MG_TRUE;
+    }
+    if (isPut) {
+      char dirBuf[MAX_PATH];
+      if (absolutePath("data/tool-images", dirBuf)) {
+        mkdir(dirBuf, 0755);
+      }
+      std::string relPath = "data/tool-images/" + name;
+      return WriteMachineFile(conn, relPath.c_str(), conn->content ? conn->content : "", conn->content_len);
+    }
+  }
+
+  // 5. CNC programs: GET /api/kmx/programs & GET/PUT /api/kmx/programs/:name
+  if (strcmp(uri, "/api/kmx/programs") == 0 && isGet) {
+    return ListMachineDirJson(conn, "gcode");
+  }
+  if (strncmp(uri, "/api/kmx/programs/", 18) == 0) {
+    std::string name;
+    if (!decodeUrlSegment(uri + 18, name)) {
+      mg_send_status(conn, 400);
+      sendCorsHeaders(conn);
+      mg_printf_data(conn, "%s", "Invalid program name");
+      return MG_TRUE;
+    }
+    std::string relPath = "gcode/" + name;
+    if (isGet) {
+      return ServeMachineFile(conn, relPath.c_str(), "text/plain; charset=utf-8");
+    }
+    if (isPut) {
+      return WriteMachineFile(conn, relPath.c_str(), conn->content ? conn->content : "", conn->content_len);
+    }
+  }
+
+  // 6. C-Programs: GET /api/kmx/c-programs & GET/PUT /api/kmx/c-programs/:name
+  if (strcmp(uri, "/api/kmx/c-programs") == 0 && isGet) {
+    return ListMachineDirJson(conn, "c-programs");
+  }
+  if (strncmp(uri, "/api/kmx/c-programs/", 20) == 0) {
+    std::string name;
+    if (!decodeUrlSegment(uri + 20, name)) {
+      mg_send_status(conn, 400);
+      sendCorsHeaders(conn);
+      mg_printf_data(conn, "%s", "Invalid c-program name");
+      return MG_TRUE;
+    }
+    std::string relPath = "c-programs/" + name;
+    if (isGet) {
+      return ServeMachineFile(conn, relPath.c_str(), "text/plain; charset=utf-8");
+    }
+    if (isPut) {
+      return WriteMachineFile(conn, relPath.c_str(), conn->content ? conn->content : "", conn->content_len);
+    }
+  }
+
+  return -1;
+}
+
 int WebController::HandleApiRequest(struct mg_connection *conn) {
 
   if (!strcmp(conn->request_method, "GET") && !strcmp(conn->uri, "/api/kmx/capabilities")) {
     emitCapabilities(gp_response, MAX_RESPONSE);
     sendCorsHeaders(conn);
+    mg_send_header(conn, "Cache-Control", "no-store");
     mg_send_header(conn, "Content-Type", "application/json");
     mg_printf_data(conn, "%s", gp_response);
     return MG_TRUE;
+  }
+
+  int semanticResult = HandleSemanticResourceRequest(conn);
+  if (semanticResult >= 0) {
+    return semanticResult;
   }
 
   if (conn->content == NULL) {

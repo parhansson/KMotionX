@@ -27,8 +27,19 @@ with tempfile.TemporaryDirectory(prefix="kmx-layout-", dir=os.environ.get("TMPDI
     assert list((prefix / "lib/kmx").glob("libKMotionX.*"))
     assert (prefix / "share/kmx/DSP_KFLOP/DSPKFLOP.out").is_file()
     assert (prefix / "share/kmx/DSP_KOGNA/DSPKOGNA.out").is_file()
+    assert (prefix / "share/kmx/tool-images/EndMill-z.wrl").is_file()
     machine = home / ".kmotionx/default-machine"
-    files = ("data/emc.var", "data/Default.tbl", "data/Kinematics.txt", "c-programs/BlinkKFLOP.c")
+    files = (
+        "data/emc.var",
+        "data/Default.tbl",
+        "c-programs/BlinkKFLOP.c",
+        "settings/machine.json",
+        "gcode/DynoMotion.ngc",
+        "gcode/Simple Demo.ngc",
+    )
+    assert not (machine / "data/Kinematics.txt").exists()
+    assert (machine / "gcode").is_dir()
+    assert (machine / "data/tool-images").is_dir()
     for name in files:
         assert (machine / name).is_file()
         (machine / name).write_text("user modified")

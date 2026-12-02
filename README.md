@@ -107,7 +107,10 @@ Paths below are relative to the configured prefix:
 | `libexec/kmx/` | Private helpers: `KMotionServer` and `tcc67` |
 | `share/kmx/DSP_KFLOP/` | Bundled KFLOP DSP resources and headers |
 | `share/kmx/DSP_KOGNA/` | Bundled KOGNA DSP resources and headers |
+| `share/kmx/tool-images/` | Shared default 3D tool models (`.wrl`/`.obj`) used as fallback by `kmxWeb` |
 | `include/kmx/` | Public headers |
+
+`share/kmx/web/` is owned by [KMotionXCNC](https://github.com/parhansson/KMotionXCNC) and is neither created nor removed by KMotionX's `make install` / `make uninstall`.
 
 Private helpers do not need to be on `PATH`. Runtime paths follow the configure
 directory options; `--libdir` controls where KMotionX libraries are installed,
@@ -132,17 +135,22 @@ $HOME/.kmotionx/default-machine/
 ├── data/
 │   ├── emc.var
 │   ├── Default.tbl
-│   └── Kinematics.txt
-└── c-programs/
-    └── BlinkKFLOP.c
+│   └── tool-images/         # Machine-specific 3D tool models (empty; falls back to share/kmx/tool-images/)
+├── c-programs/
+│   └── BlinkKFLOP.c
+├── gcode/                   # Seeded with sample programs from GCode Programs/
+└── settings/
+    └── machine.json
 ```
 
 Each template is copied only if its destination does not exist. Reinstalling
-does not overwrite edited machine files.
+does not overwrite edited machine files, and `make uninstall` preserves the
+machine root.
 
-The supplied `Kinematics.txt` selects `Kinematics3Rod`. This is not a universal
-machine default: check the kinematics, variables and tool table against your
-hardware before running controller programs.
+`data/Kinematics.txt` is omitted by default so KMotionX uses standard linear
+Cartesian kinematics. Add `data/Kinematics.txt` (or configure it via `kmxWeb`)
+only when using non-Cartesian kinematics. Always check axis calibration, limits,
+variables and tool table against your hardware before running controller programs.
 
 To select a different machine root, create or edit `$HOME/.kmxrc`:
 
@@ -155,8 +163,8 @@ root, not its `data/` subdirectory. Do not use quotes, `$HOME` or `~` in the
 value; they are not expanded. Replace an existing `machineDataPath` entry rather
 than adding a duplicate.
 
-Every selected root must contain readable `data/emc.var`, `data/Default.tbl`
-and `data/Kinematics.txt`. Default relative C-program names resolve under
+Every selected root must contain readable `data/emc.var` and `data/Default.tbl`
+(`data/Kinematics.txt` is optional). Default relative C-program names resolve under
 `c-programs/`. Without an override, the default root above is used.
 
 Optional user-wide language preferences belong in

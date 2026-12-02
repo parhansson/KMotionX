@@ -1,0 +1,109 @@
+{
+  "name": "Default Machine",
+  "description": "Default KMotionX 3-axis machine template — review calibration, limits and actions before hardware use",
+  "dimX": 11.811023622047244,
+  "dimY": 7.874015748031496,
+  "dimZ": 3.937007874015748,
+  "defaultUnit": "mm",
+  "axes": [
+    {
+      "name": "X",
+      "countsPerUnit": 2540,
+      "maxAccel": 10,
+      "maxVel": 20,
+      "jogVel": 2000
+    },
+    {
+      "name": "Y",
+      "countsPerUnit": 2540,
+      "maxAccel": 10,
+      "maxVel": 20,
+      "jogVel": 2000
+    },
+    {
+      "name": "Z",
+      "countsPerUnit": 2540,
+      "maxAccel": 10,
+      "maxVel": 10,
+      "jogVel": 1000
+    },
+    {
+      "name": "A"
+    },
+    {
+      "name": "B"
+    },
+    {
+      "name": "C"
+    }
+  ],
+  "tplanner": {
+    "breakangle": 30,
+    "cornertolerance": 0.002,
+    "lookahead": 3,
+    "collineartolerance": 0.0005,
+    "facetangle": 0.5
+  },
+  "actions": [
+    { "action": 0, "name": "M0" },
+    { "action": 0, "name": "M1" },
+    { "action": 0, "name": "M2" },
+    { "action": 0, "name": "M3" },
+    { "action": 0, "name": "M4" },
+    { "action": 0, "name": "M5" },
+    { "action": 0, "name": "M6" },
+    { "action": 0, "name": "M7" },
+    { "action": 0, "name": "M8" },
+    { "action": 0, "name": "M9" },
+    { "action": 0, "name": "S" }
+  ],
+  "specialActions": [
+    { "action": 0, "name": "M30" },
+    { "action": 0, "name": "Cycle Start" },
+    { "action": 0, "name": "Halt" },
+    { "action": 0, "name": "Stop" },
+    { "action": 0, "name": "Feedhold" },
+    { "action": 0, "name": "Resume" },
+    { "action": 0, "name": "Prog Start" },
+    { "action": 0, "name": "Prog Exit" }
+  ],
+  "extendedActions": [
+    { "action": 0, "name": "M100" },
+    { "action": 0, "name": "M101" },
+    { "action": 0, "name": "M102" },
+    { "action": 0, "name": "M103" },
+    { "action": 0, "name": "M104" },
+    { "action": 0, "name": "M105" },
+    { "action": 0, "name": "M106" },
+    { "action": 0, "name": "M107" },
+    { "action": 0, "name": "M108" },
+    { "action": 0, "name": "M109" },
+    { "action": 0, "name": "M110" },
+    { "action": 0, "name": "M111" },
+    { "action": 0, "name": "M112" },
+    { "action": 0, "name": "M113" },
+    { "action": 0, "name": "M114" },
+    { "action": 0, "name": "M115" },
+    { "action": 0, "name": "M116" },
+    { "action": 0, "name": "M117" },
+    { "action": 0, "name": "M118" },
+    { "action": 0, "name": "M119" }
+  ],
+  "userActions": [
+    {
+      "action": 4,
+      "name": "Blink KFLOP",
+      "dParam0": 2,
+      "file": "c-programs/BlinkKFLOP.c"
+    },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 },
+    { "action": 0 }
+  ]
+}

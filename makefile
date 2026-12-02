@@ -57,13 +57,14 @@ install: subdirs
 	$(INSTALL) -m644 $(addprefix $(BUILD_ROOT)/KMotionX/include/,$(KMX_HEADERS)) "$(includedir)/kmx/KMotionX"
 	cp -R "$(BUILD_ROOT)/KMotionX/include/ftdi" "$(includedir)/kmx/KMotionX"
 	cp -R "$(BUILD_ROOT)/KMotionX/include/win" "$(includedir)/kmx/KMotionX"
-	mkdir -p "$(kmxdatadir)/DSP_KFLOP" "$(kmxdatadir)/DSP_KOGNA"
+	mkdir -p "$(kmxdatadir)/DSP_KFLOP" "$(kmxdatadir)/DSP_KOGNA" "$(kmxdatadir)/tool-images"
 	cp -R "$(BUILD_ROOT)/DSP_KFLOP/." "$(kmxdatadir)/DSP_KFLOP/"
 	cp -R "$(BUILD_ROOT)/DSP_KOGNA/." "$(kmxdatadir)/DSP_KOGNA/"
+	cp -R "$(BUILD_ROOT)/KMotion/Data/ToolImages/." "$(kmxdatadir)/tool-images/"
 	@if test -z "$(DESTDIR)"; then \
 	  machine_root="$(HOME)/.kmotionx/default-machine"; \
-	  mkdir -p "$$machine_root/data" "$$machine_root/c-programs"; \
-	  for file in emc.var Default.tbl Kinematics.txt; do \
+	  mkdir -p "$$machine_root/data" "$$machine_root/data/tool-images" "$$machine_root/c-programs" "$$machine_root/gcode" "$$machine_root/settings"; \
+	  for file in emc.var Default.tbl; do \
 	    if test ! -e "$$machine_root/data/$$file"; then \
 	      $(INSTALL) -m644 "$(BUILD_ROOT)/KMotionX/default-machine/data/$$file" "$$machine_root/data/$$file"; \
 	    fi; \
@@ -71,6 +72,17 @@ install: subdirs
 	  if test ! -e "$$machine_root/c-programs/BlinkKFLOP.c"; then \
 	    $(INSTALL) -m644 "$(BUILD_ROOT)/KMotionX/default-machine/c-programs/BlinkKFLOP.c" "$$machine_root/c-programs/BlinkKFLOP.c"; \
 	  fi; \
+	  if test ! -e "$$machine_root/settings/machine.json"; then \
+	    $(INSTALL) -m644 "$(BUILD_ROOT)/KMotionX/default-machine/settings/machine.json" "$$machine_root/settings/machine.json"; \
+	  fi; \
+	  for src in "$(BUILD_ROOT)/GCode Programs/"*; do \
+	    if test -f "$$src"; then \
+	      base=$$(basename "$$src"); \
+	      if test ! -e "$$machine_root/gcode/$$base"; then \
+	        $(INSTALL) -m644 "$$src" "$$machine_root/gcode/$$base"; \
+	      fi; \
+	    fi; \
+	  done; \
 	else echo "DESTDIR set: skipping user machine seeding"; fi
 
 
@@ -79,7 +91,7 @@ uninstall:
 	rm -rfv "$(includedir)/kmx"
 	rm -fv $(foreach P,$(KMXPROGS),"$(bindir)/$P")
 	rm -fv $(foreach P,$(KMXHELPERS),"$(kmxlibexecdir)/$P")
-	rm -rfv "$(kmxdatadir)/DSP_KFLOP" "$(kmxdatadir)/DSP_KOGNA"
+	rm -rfv "$(kmxdatadir)/DSP_KFLOP" "$(kmxdatadir)/DSP_KOGNA" "$(kmxdatadir)/tool-images"
 
 clean:
 #rm -f *.o *~

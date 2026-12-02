@@ -66,6 +66,11 @@ private:
 
   void ListDir(struct json_token *paramtoken);
   int OpenFile(struct mg_connection *conn, struct json_token *paramtoken);
+  int HandleSemanticResourceRequest(struct mg_connection *conn);
+  int ServeResolvedFile(struct mg_connection *conn, const char *absPath, const char *contentType);
+  int ServeMachineFile(struct mg_connection *conn, const char *relPath, const char *contentType);
+  int WriteMachineFile(struct mg_connection *conn, const char *relPath, const char *data, size_t len);
+  int ListMachineDirJson(struct mg_connection *conn, const char *relDir);
   int HandleApiRequest(struct mg_connection *conn);
   int HandleJsonRequest(struct mg_connection *conn, const char *object, const char *func);
   void HandleUploadRequest(struct mg_connection *conn);
