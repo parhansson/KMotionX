@@ -26,7 +26,12 @@ with tempfile.TemporaryDirectory(prefix="kmx-http-", dir=os.environ.get("TMPDIR"
     (machine / "settings/importcnf.json").write_text('{"svg": {}}')
     (machine / "settings/fonts/font.ttf").write_bytes(b"font fixture")
     (machine / "settings/textures/texture.png").write_bytes(b"texture fixture")
+    (machine / "gcode/zeta.ngc").write_text("M2\n")
+    (machine / "gcode/Beta.ngc").write_text("M2\n")
+    (machine / "gcode/alpha.ngc").write_text("M2\n")
     (machine / "gcode/example.ngc").write_text("M2\n")
+    (machine / "gcode/subB").mkdir()
+    (machine / "gcode/subA").mkdir()
     (machine / "escape").symlink_to(home, target_is_directory=True)
     (home / ".kmxrc").write_text(f"machineDataPath={machine}\n")
     webroot = home / "web assets"
@@ -105,6 +110,8 @@ with tempfile.TemporaryDirectory(prefix="kmx-http-", dir=os.environ.get("TMPDIR"
         assert status == 200 and json.loads(content) == {"svg": {}}, (status, content)
         status, content, _ = api("listDir", "gcode")
         assert status == 200 and b"example.ngc" in content, (status, content)
+        listed_names = [entry["name"] for entry in json.loads(content)["files"]]
+        assert listed_names == ["subA", "subB", "alpha.ngc", "Beta.ngc", "example.ngc", "zeta.ngc"], listed_names
         for path in ["../.kmxrc", str(home / ".kmxrc"), "escape/.kmxrc"]:
             assert api("openFile", path)[0] == 403, path
         assert api("setMachineFile", "other.json")[0] == 409

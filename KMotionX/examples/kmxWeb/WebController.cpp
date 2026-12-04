@@ -6,12 +6,14 @@
  */
 
 #include "WebController.h"
+#include <algorithm>
 #include <ctype.h>
 #include <dirent.h>
 #include <set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <vector>
 #include "json.h"
 #include "utils.h"
 
@@ -720,6 +722,17 @@ int WebController::WriteMachineFile(struct mg_connection *conn, const char *relP
   return MG_TRUE;
 }
 
+static bool compareFileNamesCaseInsensitive(const std::string &a, const std::string &b) {
+  size_t len = std::min(a.size(), b.size());
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char ca = static_cast<unsigned char>(tolower(static_cast<unsigned char>(a[i])));
+    unsigned char cb = static_cast<unsigned char>(tolower(static_cast<unsigned char>(b[i])));
+    if (ca != cb) return ca < cb;
+  }
+  if (a.size() != b.size()) return a.size() < b.size();
+  return a < b;
+}
+
 int WebController::ListMachineDirJson(struct mg_connection *conn, const char *relDir) {
   char resolved[MAX_PATH];
   if (!absolutePath(relDir, resolved)) {
@@ -731,17 +744,29 @@ int WebController::ListMachineDirJson(struct mg_connection *conn, const char *re
   DIR *dp = opendir(resolved);
   std::string out = "{\"files\":[";
   if (dp) {
-    bool first = true;
+    struct Entry {
+      std::string name;
+      int type;
+    };
+    std::vector<Entry> entries;
     struct dirent *ep;
     while ((ep = readdir(dp)) != NULL) {
       if (ep->d_name[0] == '.') continue;
-      if (!first) out += ",";
-      first = false;
-      char entryBuf[512];
-      json_emit(entryBuf, sizeof(entryBuf), "{s:s,s:i}", "name", ep->d_name, "type", (int)ep->d_type);
-      out += entryBuf;
+      entries.push_back({ep->d_name, (int)ep->d_type});
     }
     closedir(dp);
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+      bool aDir = (a.type == DT_DIR);
+      bool bDir = (b.type == DT_DIR);
+      if (aDir != bDir) return aDir;
+      return compareFileNamesCaseInsensitive(a.name, b.name);
+    });
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (i > 0) out += ",";
+      char entryBuf[512];
+      json_emit(entryBuf, sizeof(entryBuf), "{s:s,s:i}", "name", entries[i].name.c_str(), "type", entries[i].type);
+      out += entryBuf;
+    }
   }
   out += "]}";
   sendCorsHeaders(conn);
@@ -1196,20 +1221,32 @@ void WebController::ListDir(struct json_token *paramtoken){
       }
       dp = opendir (absoluteDir);
       if (dp != NULL){
-          w += json_emit(gp_response+w, MAX_RESPONSE-w, "{s: s, s: [", "dir", absoluteDir,"files");
-          //w += snprintf(gp_response+w, MAX_RESPONSE-w, "[");
+          struct Entry {
+            std::string name;
+            int type;
+          };
+          std::vector<Entry> entries;
           while ((ep = readdir(dp))){
             if (!strcmp(ep->d_name, ".") || !strcmp(ep->d_name, "..")) continue;
-            //printf("%d %s\n", ep->d_type, ep->d_name);
+            entries.push_back({ep->d_name, (int)ep->d_type});
+          }
+          (void) closedir (dp);
+          std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+            bool aDir = (a.type == DT_DIR);
+            bool bDir = (b.type == DT_DIR);
+            if (aDir != bDir) return aDir;
+            return compareFileNamesCaseInsensitive(a.name, b.name);
+          });
+          w += json_emit(gp_response+w, MAX_RESPONSE-w, "{s: s, s: [", "dir", absoluteDir,"files");
+          for (size_t i = 0; i < entries.size(); ++i) {
             if(first){
               first = 0;
-              w += json_emit(gp_response+w, MAX_RESPONSE-w, "{s: s, s: i}", "name", ep->d_name,"type",ep->d_type );
+              w += json_emit(gp_response+w, MAX_RESPONSE-w, "{s: s, s: i}", "name", entries[i].name.c_str(),"type",entries[i].type );
             } else {
-              w += json_emit(gp_response+w, MAX_RESPONSE-w, ",{s: s, s: i}", "name", ep->d_name,"type",ep->d_type );
+              w += json_emit(gp_response+w, MAX_RESPONSE-w, ",{s: s, s: i}", "name", entries[i].name.c_str(),"type",entries[i].type );
             }
           }
           w += snprintf(gp_response+w, MAX_RESPONSE-w, "]}");
-          (void) closedir (dp);
       } else {
         w += json_emit(gp_response+w, MAX_RESPONSE-w, "{s: s, s: []}", "dir", absoluteDir,"files");
         this->DoErrorMessage(strerror(errno));
